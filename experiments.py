@@ -1,0 +1,381 @@
+"""Group 6 core experiments: predict a recipe's cuisine from its text.
+
+Input : train.csv, dev.csv, test.csv made by preprocess.py
+        (columns id, name, label, ingredients, instructions).
+Runs  :
+  1. Baselines: most-frequent class, uniform random guess.
+  2. TF-IDF + logistic regression in 4 feature settings, one vectorizer per field:
+       (a) ingredients only
+       (b) instructions only
+       (c) ingredients + full instructions
+       (d) ingredients + technique-lexicon features only (key control:
+           instructions repeat ingredient names, so (d) asks whether the
+           *cooking techniques* add anything beyond the ingredients)
+  3. C tuned on dev by macro F1; each tuned model is scored ONCE on test.
+  4. McNemar's test: (a) vs (b), (a) vs (c), (a) vs (d), on test predictions.
+  5. Confusion matrix + most-confused cuisine pairs for the best setting
+     (best = highest dev macro F1, so test is never used to choose).
+  6. Top logistic-regression weights per cuisine (for the explanations).
+
+Outputs (in RESULTS_DIR):
+  summary.csv            one row per system: best C, dev macro F1, test accuracy,
+                         macro precision / recall / F1
+  per_class_f1.csv       test F1 for each cuisine x system
+  dev_tuning.csv         dev macro F1 for every C tried
+  mcnemar.csv            b, c, statistic, p-value for each comparison
+  confusion_matrix.csv   counts, best setting (rows = true, cols = predicted)
+  confusion_matrix.png   row-normalised heat map of the same
+  top_confused_pairs.csv most frequent (true -> predicted) mistakes
+  top_weights.csv        top features per cuisine for every LR setting
+  test_predictions.csv   gold label + every system's prediction per test recipe
+  macro_f1_by_setting.png bar chart of test macro F1
+
+Kaggle: run preprocess.py first IN THE SAME NOTEBOOK SESSION (its output in
+/kaggle/working/cuisine_data disappears when the session restarts), then paste
+this file into a new cell and run it.
+Command line: python experiments.py [data_dir] [results_dir] [--drop-noisy]
+Uses pandas, scikit-learn, scipy, and matplotlib for the two plots.
+"""
+import os
+import re
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+from scipy import sparse
+from scipy.stats import binomtest, chi2
+from sklearn.dummy import DummyClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, confusion_matrix,
+                             precision_recall_fscore_support)
+
+# ---------------------------------------------------------------- settings
+# Set to True to rerun everything without the canadian and australian labels
+# (these tags may reflect where the poster lives, not the dish's origin).
+DROP_NOISY = False
+NOISY_LABELS = ["canadian", "australian"]
+
+DATA_DIR = "/kaggle/working/cuisine_data"
+RESULTS_DIR = "/kaggle/working/results"
+C_GRID = [0.1, 0.3, 1, 3, 10]
+SEED = 42
+TOP_K_WEIGHTS = 15
+TOP_K_PAIRS = 20
+
+# Command-line use. In a notebook sys.argv holds kernel arguments, so only
+# take arguments that look like ours.
+_args = [a for a in sys.argv[1:] if not a.startswith("-") and not a.endswith(".json")]
+if "--drop-noisy" in sys.argv:
+    DROP_NOISY = True
+if _args:
+    DATA_DIR = _args[0]
+    RESULTS_DIR = _args[1] if len(_args) > 1 else "results"
+if DROP_NOISY:
+    RESULTS_DIR = RESULTS_DIR.rstrip("/") + "_no_canadian_australian"
+
+if not os.path.exists(os.path.join(DATA_DIR, "train.csv")):
+    raise FileNotFoundError(
+        f"No train.csv in {DATA_DIR}. Run preprocess.py first in this same "
+        "notebook session (Kaggle clears /kaggle/working when the session restarts)."
+    )
+
+# ---------------------------------------------------------------- technique lexicon
+# Majumder et al. (2019) built a list of 58 cooking techniques from the 384
+# cooking actions of Bosselut et al. (2018), but the paper does not print the
+# list (it names only bake, combine, pour, boil). The list below is OUR
+# RECONSTRUCTION: 58 common cooking techniques including those four. Say so in
+# the paper. Each entry maps a technique name to a regex that matches its
+# common inflections (bake / bakes / baked / baking).
+TECHNIQUES = {
+    "bake": r"bak(e|es|ed|ing)",
+    "barbecue": r"(barbecu\w*|barbeque\w*|bbq)",
+    "baste": r"bast(e|es|ed|ing)",
+    "beat": r"beat(s|en|ing)?",
+    "blanch": r"blanch(es|ed|ing)?",
+    "blend": r"blend(s|ed|ing)?",
+    "boil": r"boil(s|ed|ing)?",
+    "braise": r"brais(e|es|ed|ing)",
+    "brine": r"brin(e|es|ed|ing)",
+    "broil": r"broil(s|ed|ing)?",
+    "brown": r"brown(s|ed|ing)",
+    "caramelize": r"carameli[sz](e|es|ed|ing)",
+    "chill": r"chill(s|ed|ing)?",
+    "chop": r"chop(s|ped|ping)?",
+    "coat": r"coat(s|ed|ing)?",
+    "combine": r"combin(e|es|ed|ing)",
+    "cream": r"cream(ed|ing)",
+    "crush": r"crush(es|ed|ing)?",
+    "deep_fry": r"deep[- ]?fr(y|ies|ied|ying)",
+    "deglaze": r"deglaz(e|es|ed|ing)",
+    "dice": r"dic(e|es|ed|ing)",
+    "drain": r"drain(s|ed|ing)?",
+    "dredge": r"dredg(e|es|ed|ing)",
+    "ferment": r"ferment(s|ed|ing)?",
+    "flambe": r"flamb(e|é|eed|éed|eing)",
+    "fold": r"fold(s|ed|ing)?",
+    "freeze": r"(freez(e|es|ing)|froze|frozen)",
+    "fry": r"fr(y|ies|ied|ying)",
+    "garnish": r"garnish(es|ed|ing)?",
+    "glaze": r"glaz(e|es|ed|ing)",
+    "grate": r"grat(e|es|ed|ing)",
+    "grill": r"grill(s|ed|ing)?",
+    "grind": r"grind(s|ing)?",  # not "ground": ground beef is an ingredient
+    "knead": r"knead(s|ed|ing)?",
+    "marinate": r"marinat(e|es|ed|ing)",
+    "mash": r"mash(es|ed|ing)?",
+    "melt": r"melt(s|ed|ing)?",
+    "mince": r"minc(e|es|ed|ing)",
+    "mix": r"mix(es|ed|ing)?",
+    "pickle": r"pickl(e|es|ed|ing)",
+    "poach": r"poach(es|ed|ing)?",
+    "pour": r"pour(s|ed|ing)?",
+    "puree": r"pur(e|é)e(s|d|ing)?",
+    "reduce": r"reduc(e|es|ed|ing)",
+    "roast": r"roast(s|ed|ing)?",
+    "roll": r"roll(s|ed|ing)?",
+    "saute": r"saut(e|é)(s|ed|éed|eed|ing)?",
+    "scramble": r"scrambl(e|es|ed|ing)",
+    "sear": r"sear(s|ed|ing)?",
+    "shred": r"shred(s|ded|ding)?",
+    "simmer": r"simmer(s|ed|ing)?",
+    "slow_cook": r"(slow[- ]?cook\w*|crock[- ]?pot)",
+    "smoke": r"smok(e|es|ed|ing)",
+    "steam": r"steam(s|ed|ing)?",
+    "stew": r"stew(s|ed|ing)?",
+    "stir_fry": r"stir[- ]?fr(y|ies|ied|ying)",
+    "toast": r"toast(s|ed|ing)?",
+    "whisk": r"whisk(s|ed|ing)?",
+}
+# Some entries above are distinct techniques that share a word (deep_fry,
+# stir_fry also contain "fry"); the plain "fry" count includes them, which is
+# fine for a bag-of-techniques feature.
+assert len(TECHNIQUES) == 58, len(TECHNIQUES)
+TECH_RES = [(name, re.compile(r"\b" + pat + r"\b")) for name, pat in TECHNIQUES.items()]
+
+
+def techniques_text(instructions):
+    """'preheat oven. bake 20 min, then drain' -> 'bake drain'
+    Keeps ONLY technique words, one token per mention, so setting (d) sees
+    how a dish is cooked but not which ingredients the steps mention."""
+    out = []
+    for name, rx in TECH_RES:
+        out += [name] * len(rx.findall(instructions))
+    return " ".join(out)
+
+
+# ---------------------------------------------------------------- data
+def load(split):
+    df = pd.read_csv(os.path.join(DATA_DIR, f"{split}.csv"))
+    df["ingredients"] = df["ingredients"].fillna("")
+    df["instructions"] = df["instructions"].fillna("")
+    if DROP_NOISY:
+        df = df[~df["label"].isin(NOISY_LABELS)].reset_index(drop=True)
+    df["techniques"] = df["instructions"].apply(techniques_text)
+    return df
+
+
+train, dev, test = load("train"), load("dev"), load("test")
+LABELS = sorted(train["label"].unique())
+print(f"Data from {DATA_DIR}" + ("  (canadian + australian DROPPED)" if DROP_NOISY else ""))
+print(f"train {len(train):,}  dev {len(dev):,}  test {len(test):,}  cuisines {len(LABELS)}")
+print(f"Recipes with no technique word found: "
+      f"{(train['techniques'] == '').mean():.1%} of train")
+os.makedirs(RESULTS_DIR, exist_ok=True)
+
+
+# ---------------------------------------------------------------- features
+def make_vectorizer(field):
+    """One TF-IDF vectorizer per field, fit on train only."""
+    if field == "ingredients":
+        # preprocess.py already joined each ingredient into one token
+        # (olive_oil), so split on whitespace only.
+        return TfidfVectorizer(token_pattern=r"\S+", min_df=2, sublinear_tf=True)
+    if field == "instructions":
+        return TfidfVectorizer(ngram_range=(1, 2), min_df=3, max_features=100_000,
+                               stop_words="english", sublinear_tf=True)
+    if field == "techniques":
+        return TfidfVectorizer(token_pattern=r"\S+", vocabulary=list(TECHNIQUES),
+                               sublinear_tf=True)
+    raise ValueError(field)
+
+
+SETTINGS = {
+    "a_ingredients": ["ingredients"],
+    "b_instructions": ["instructions"],
+    "c_ingredients+instructions": ["ingredients", "instructions"],
+    "d_ingredients+techniques": ["ingredients", "techniques"],
+}
+
+
+def build(fields):
+    """Fit one vectorizer per field on train; stack the fields side by side."""
+    Xs = {"train": [], "dev": [], "test": []}
+    names = []
+    for f in fields:
+        vec = make_vectorizer(f)
+        Xs["train"].append(vec.fit_transform(train[f]))
+        Xs["dev"].append(vec.transform(dev[f]))
+        Xs["test"].append(vec.transform(test[f]))
+        names += [f"{f[:3]}:{n}" for n in vec.get_feature_names_out()]
+    return {k: sparse.hstack(v).tocsr() for k, v in Xs.items()}, np.array(names)
+
+
+# ---------------------------------------------------------------- evaluation
+def scores(y_true, y_pred):
+    p, r, f, _ = precision_recall_fscore_support(
+        y_true, y_pred, labels=LABELS, average="macro", zero_division=0)
+    return {"test_accuracy": accuracy_score(y_true, y_pred),
+            "test_macro_precision": p, "test_macro_recall": r, "test_macro_f1": f}
+
+
+def macro_f1(y_true, y_pred):
+    return precision_recall_fscore_support(
+        y_true, y_pred, labels=LABELS, average="macro", zero_division=0)[2]
+
+
+summary, preds, per_class, tuning, weights = [], {}, {}, [], []
+models = {}
+
+# 1) Baselines (fit on train labels only).
+for name, strategy in [("baseline_most_frequent", "most_frequent"),
+                       ("baseline_random", "uniform")]:
+    clf = DummyClassifier(strategy=strategy, random_state=SEED)
+    clf.fit(np.zeros((len(train), 1)), train["label"])
+    preds[name] = clf.predict(np.zeros((len(test), 1)))
+    dev_f1 = macro_f1(dev["label"], clf.predict(np.zeros((len(dev), 1))))
+    summary.append({"system": name, "best_C": None, "dev_macro_f1": dev_f1,
+                    **scores(test["label"], preds[name])})
+
+# 2-3) Logistic regression in the four settings, C tuned on dev.
+for setting, fields in SETTINGS.items():
+    t0 = time.time()
+    X, feat_names = build(fields)
+    best = (-1, None, None)
+    for C in C_GRID:
+        clf = LogisticRegression(C=C, max_iter=2000, random_state=SEED)
+        clf.fit(X["train"], train["label"])
+        f1 = macro_f1(dev["label"], clf.predict(X["dev"]))
+        tuning.append({"system": setting, "C": C, "dev_macro_f1": f1})
+        print(f"  {setting:28s} C={C:<5} dev macro F1 = {f1:.4f}")
+        if f1 > best[0]:
+            best = (f1, C, clf)
+    dev_f1, C, clf = best
+    preds[setting] = clf.predict(X["test"])          # the one look at test
+    models[setting] = clf
+    summary.append({"system": setting, "best_C": C, "dev_macro_f1": dev_f1,
+                    **scores(test["label"], preds[setting])})
+    print(f"{setting}: best C={C}, {X['train'].shape[1]:,} features, "
+          f"test macro F1 = {summary[-1]['test_macro_f1']:.4f} ({time.time() - t0:.0f}s)\n")
+
+    # 6) Top weights per cuisine (positive = evidence FOR that cuisine).
+    for i, cuisine in enumerate(clf.classes_):
+        top = np.argsort(clf.coef_[i])[::-1][:TOP_K_WEIGHTS]
+        for rank, j in enumerate(top, 1):
+            weights.append({"system": setting, "cuisine": cuisine, "rank": rank,
+                            "feature": feat_names[j], "weight": clf.coef_[i, j]})
+
+summary = pd.DataFrame(summary)
+summary.to_csv(os.path.join(RESULTS_DIR, "summary.csv"), index=False)
+pd.DataFrame(tuning).to_csv(os.path.join(RESULTS_DIR, "dev_tuning.csv"), index=False)
+pd.DataFrame(weights).to_csv(os.path.join(RESULTS_DIR, "top_weights.csv"), index=False)
+
+for name, p in preds.items():
+    per_class[name] = precision_recall_fscore_support(
+        test["label"], p, labels=LABELS, average=None, zero_division=0)[2]
+per_class = pd.DataFrame(per_class, index=LABELS)
+per_class["test_support"] = test["label"].value_counts().reindex(LABELS).values
+per_class.to_csv(os.path.join(RESULTS_DIR, "per_class_f1.csv"), index_label="cuisine")
+
+out = test[["id", "name", "label"]].copy()
+for name, p in preds.items():
+    out[name] = p
+out.to_csv(os.path.join(RESULTS_DIR, "test_predictions.csv"), index=False)
+
+print("=== Test results (each model tuned on dev, scored once on test) ===")
+print(summary.round(4).to_string(index=False))
+print("\n=== Test F1 per cuisine ===")
+print(per_class.round(3).to_string())
+
+
+# ---------------------------------------------------------------- 4) McNemar
+def mcnemar(gold, p1, p2):
+    """b = system 1 right & system 2 wrong, c = the reverse.
+    Exact binomial test when b + c < 25, else chi-square with continuity
+    correction (the standard textbook version)."""
+    r1, r2 = (p1 == gold), (p2 == gold)
+    b, c = int((r1 & ~r2).sum()), int((~r1 & r2).sum())
+    if b + c == 0:
+        return b, c, 0.0, 1.0, "none"
+    if b + c < 25:
+        return b, c, float(min(b, c)), binomtest(min(b, c), b + c, 0.5).pvalue, "exact"
+    stat = (abs(b - c) - 1) ** 2 / (b + c)
+    return b, c, stat, chi2.sf(stat, df=1), "chi2"
+
+
+gold = test["label"].values
+rows = []
+for other in ["b_instructions", "c_ingredients+instructions", "d_ingredients+techniques"]:
+    b, c, stat, p, kind = mcnemar(gold, preds["a_ingredients"], preds[other])
+    rows.append({"comparison": f"a_ingredients vs {other}",
+                 "a_right_other_wrong (b)": b, "a_wrong_other_right (c)": c,
+                 "statistic": stat, "p_value": p, "test": kind,
+                 "significant_at_0.05": p < 0.05})
+mc = pd.DataFrame(rows)
+mc.to_csv(os.path.join(RESULTS_DIR, "mcnemar.csv"), index=False)
+print("\n=== McNemar's test vs setting (a) ===")
+print(mc.to_string(index=False))
+
+# ---------------------------------------------------------------- 5) confusion
+lr_rows = summary[summary["system"].isin(SETTINGS)]
+best_setting = lr_rows.loc[lr_rows["dev_macro_f1"].idxmax(), "system"]
+cm = confusion_matrix(gold, preds[best_setting], labels=LABELS)
+pd.DataFrame(cm, index=LABELS, columns=LABELS).to_csv(
+    os.path.join(RESULTS_DIR, "confusion_matrix.csv"), index_label="true \\ predicted")
+
+pairs = []
+for i, t in enumerate(LABELS):
+    for j, p in enumerate(LABELS):
+        if i != j and cm[i, j] > 0:
+            pairs.append({"true": t, "predicted": p, "count": int(cm[i, j]),
+                          "share_of_true_class": cm[i, j] / cm[i].sum()})
+pairs = pd.DataFrame(pairs).sort_values("count", ascending=False).head(TOP_K_PAIRS)
+pairs.to_csv(os.path.join(RESULTS_DIR, "top_confused_pairs.csv"), index=False)
+print(f"\n=== Most confused pairs, best setting by dev macro F1: {best_setting} ===")
+print(pairs.round(3).to_string(index=False))
+
+# ---------------------------------------------------------------- plots
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    norm = cm / cm.sum(axis=1, keepdims=True)
+    fig, ax = plt.subplots(figsize=(11, 9))
+    im = ax.imshow(norm, cmap="Blues", vmin=0, vmax=1)
+    ax.set_xticks(range(len(LABELS)), LABELS, rotation=90, fontsize=8)
+    ax.set_yticks(range(len(LABELS)), LABELS, fontsize=8)
+    ax.set_xlabel("Predicted cuisine")
+    ax.set_ylabel("True cuisine")
+    ax.set_title(f"Confusion matrix (row-normalised), {best_setting}, test set")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    fig.tight_layout()
+    fig.savefig(os.path.join(RESULTS_DIR, "confusion_matrix.png"), dpi=200)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.barh(summary["system"], summary["test_macro_f1"], color="#4a7fb5")
+    for y, v in enumerate(summary["test_macro_f1"]):
+        ax.text(v + 0.005, y, f"{v:.3f}", va="center", fontsize=9)
+    ax.invert_yaxis()
+    ax.set_xlabel("Test macro F1")
+    ax.set_xlim(0, max(1.0, summary["test_macro_f1"].max() + 0.1))
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(os.path.join(RESULTS_DIR, "macro_f1_by_setting.png"), dpi=200)
+    plt.close(fig)
+except ImportError:
+    print("matplotlib not installed; skipped the two plots (CSVs are written).")
+
+print(f"\nWrote results to {RESULTS_DIR}: {sorted(os.listdir(RESULTS_DIR))}")
