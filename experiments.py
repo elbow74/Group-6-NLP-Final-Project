@@ -11,8 +11,11 @@ Runs  :
        (d) ingredients + technique-lexicon features only (key control:
            instructions repeat ingredient names, so (d) asks whether the
            *cooking techniques* add anything beyond the ingredients)
+       (e) ingredients + instructions with every ingredient word removed
+           (second control: if (c) beats (a) only because the steps repeat
+           the ingredient names, (e) should fall back to about (a))
   3. C tuned on dev by macro F1; each tuned model is scored ONCE on test.
-  4. McNemar's test: (a) vs (b), (a) vs (c), (a) vs (d), on test predictions.
+  4. McNemar's test on test predictions: (a) vs (b), (c), (d), (e), and (c) vs (e).
   5. Confusion matrix + most-confused cuisine pairs for the best setting
      (best = highest dev macro F1, so test is never used to choose).
   6. Top logistic-regression weights per cuisine (for the explanations).
@@ -33,7 +36,9 @@ Outputs (in RESULTS_DIR):
 Kaggle: run preprocess.py first IN THE SAME NOTEBOOK SESSION (its output in
 /kaggle/working/cuisine_data disappears when the session restarts), then paste
 this file into a new cell and run it.
-Command line: python experiments.py [data_dir] [results_dir] [--drop-noisy]
+Set ONLY_E = True to run just setting (e) (plus whatever it needs for the
+McNemar tests) without redoing the whole experiment.
+Command line: python experiments.py [data_dir] [results_dir] [--drop-noisy] [--only-e]
 Uses pandas, scikit-learn, scipy, and matplotlib for the two plots.
 """
 import os
@@ -55,6 +60,10 @@ from sklearn.metrics import (accuracy_score, confusion_matrix,
 # Set to True to rerun everything without the canadian and australian labels
 # (these tags may reflect where the poster lives, not the dish's origin).
 DROP_NOISY = False
+# Set to True to run ONLY setting (e). It reuses (a) and (c) test predictions
+# from an earlier full run in RESULTS_DIR if they are still there; otherwise it
+# refits (a) and (c) too. Writes *_e.csv files and leaves the full-run files alone.
+ONLY_E = False
 NOISY_LABELS = ["canadian", "australian"]
 
 DATA_DIR = "/kaggle/working/cuisine_data"
@@ -69,6 +78,8 @@ TOP_K_PAIRS = 20
 _args = [a for a in sys.argv[1:] if not a.startswith("-") and not a.endswith(".json")]
 if "--drop-noisy" in sys.argv:
     DROP_NOISY = True
+if "--only-e" in sys.argv:
+    ONLY_E = True
 if _args:
     DATA_DIR = _args[0]
     RESULTS_DIR = _args[1] if len(_args) > 1 else "results"
@@ -165,6 +176,43 @@ def techniques_text(instructions):
     return " ".join(out)
 
 
+TECH_ANY = re.compile("|".join(f"(?:{pat})" for pat in TECHNIQUES.values()))
+
+
+def build_ingredient_vocab(ingredient_texts):
+    """All single words used inside ingredient names in TRAIN
+    ('olive_oil soy_sauce' -> {olive, oil, soy, sauce})."""
+    vocab = set()
+    for text in ingredient_texts:
+        for tok in text.split():
+            vocab.update(w for w in tok.split("_") if w)
+    return vocab
+
+
+def is_ingredient_word(w, vocab):
+    """Match simple plurals both ways (onion / onions, tomato / tomatoes)."""
+    return (w in vocab or w + "s" in vocab or w + "es" in vocab
+            or (w.endswith("s") and w[:-1] in vocab)
+            or (w.endswith("es") and w[:-2] in vocab))
+
+
+def remove_ingredient_words(instructions, own_ingredients, vocab):
+    """Delete every word that names an ingredient: words from this recipe's own
+    ingredient list AND any word in the train ingredient vocabulary.
+    Technique words are kept even if they appear in an ingredient name
+    (baking_powder, smoked_paprika), so (e) still sees how the dish is cooked."""
+    own = build_ingredient_vocab([own_ingredients])
+
+    def repl(m):
+        w = m.group(0)
+        if TECH_ANY.fullmatch(w):
+            return w
+        if is_ingredient_word(w, own) or is_ingredient_word(w, vocab):
+            return " "
+        return w
+    return re.sub(r"\s+", " ", re.sub(r"[a-z]+", repl, instructions)).strip()
+
+
 # ---------------------------------------------------------------- data
 def load(split):
     df = pd.read_csv(os.path.join(DATA_DIR, f"{split}.csv"))
@@ -182,6 +230,18 @@ print(f"Data from {DATA_DIR}" + ("  (canadian + australian DROPPED)" if DROP_NOI
 print(f"train {len(train):,}  dev {len(dev):,}  test {len(test):,}  cuisines {len(LABELS)}")
 print(f"Recipes with no technique word found: "
       f"{(train['techniques'] == '').mean():.1%} of train")
+
+ING_VOCAB = build_ingredient_vocab(train["ingredients"])
+for _df in (train, dev, test):
+    _df["instructions_noing"] = [
+        remove_ingredient_words(ins, ing, ING_VOCAB)
+        for ins, ing in zip(_df["instructions"], _df["ingredients"])]
+_before = train["instructions"].str.split().str.len().sum()
+_after = train["instructions_noing"].str.split().str.len().sum()
+print(f"Setting (e): removed {1 - _after / _before:.1%} of instruction words "
+      f"(ingredient vocabulary: {len(ING_VOCAB):,} words)")
+print("  example before:", train["instructions"].iloc[0][:150])
+print("  example after: ", train["instructions_noing"].iloc[0][:150])
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 
@@ -192,7 +252,7 @@ def make_vectorizer(field):
         # preprocess.py already joined each ingredient into one token
         # (olive_oil), so split on whitespace only.
         return TfidfVectorizer(token_pattern=r"\S+", min_df=2, sublinear_tf=True)
-    if field == "instructions":
+    if field in ("instructions", "instructions_noing"):
         return TfidfVectorizer(ngram_range=(1, 2), min_df=3, max_features=100_000,
                                stop_words="english", sublinear_tf=True)
     if field == "techniques":
@@ -206,7 +266,9 @@ SETTINGS = {
     "b_instructions": ["instructions"],
     "c_ingredients+instructions": ["ingredients", "instructions"],
     "d_ingredients+techniques": ["ingredients", "techniques"],
+    "e_ingredients+instructions_no_ingredient_words": ["ingredients", "instructions_noing"],
 }
+E = "e_ingredients+instructions_no_ingredient_words"
 
 
 def build(fields):
@@ -218,7 +280,8 @@ def build(fields):
         Xs["train"].append(vec.fit_transform(train[f]))
         Xs["dev"].append(vec.transform(dev[f]))
         Xs["test"].append(vec.transform(test[f]))
-        names += [f"{f[:3]}:{n}" for n in vec.get_feature_names_out()]
+        prefix = "ins" if f.startswith("instructions") else f[:3]
+        names += [f"{prefix}:{n}" for n in vec.get_feature_names_out()]
     return {k: sparse.hstack(v).tocsr() for k, v in Xs.items()}, np.array(names)
 
 
@@ -233,70 +296,6 @@ def scores(y_true, y_pred):
 def macro_f1(y_true, y_pred):
     return precision_recall_fscore_support(
         y_true, y_pred, labels=LABELS, average="macro", zero_division=0)[2]
-
-
-summary, preds, per_class, tuning, weights = [], {}, {}, [], []
-models = {}
-
-# 1) Baselines (fit on train labels only).
-for name, strategy in [("baseline_most_frequent", "most_frequent"),
-                       ("baseline_random", "uniform")]:
-    clf = DummyClassifier(strategy=strategy, random_state=SEED)
-    clf.fit(np.zeros((len(train), 1)), train["label"])
-    preds[name] = clf.predict(np.zeros((len(test), 1)))
-    dev_f1 = macro_f1(dev["label"], clf.predict(np.zeros((len(dev), 1))))
-    summary.append({"system": name, "best_C": None, "dev_macro_f1": dev_f1,
-                    **scores(test["label"], preds[name])})
-
-# 2-3) Logistic regression in the four settings, C tuned on dev.
-for setting, fields in SETTINGS.items():
-    t0 = time.time()
-    X, feat_names = build(fields)
-    best = (-1, None, None)
-    for C in C_GRID:
-        clf = LogisticRegression(C=C, max_iter=2000, random_state=SEED)
-        clf.fit(X["train"], train["label"])
-        f1 = macro_f1(dev["label"], clf.predict(X["dev"]))
-        tuning.append({"system": setting, "C": C, "dev_macro_f1": f1})
-        print(f"  {setting:28s} C={C:<5} dev macro F1 = {f1:.4f}")
-        if f1 > best[0]:
-            best = (f1, C, clf)
-    dev_f1, C, clf = best
-    preds[setting] = clf.predict(X["test"])          # the one look at test
-    models[setting] = clf
-    summary.append({"system": setting, "best_C": C, "dev_macro_f1": dev_f1,
-                    **scores(test["label"], preds[setting])})
-    print(f"{setting}: best C={C}, {X['train'].shape[1]:,} features, "
-          f"test macro F1 = {summary[-1]['test_macro_f1']:.4f} ({time.time() - t0:.0f}s)\n")
-
-    # 6) Top weights per cuisine (positive = evidence FOR that cuisine).
-    for i, cuisine in enumerate(clf.classes_):
-        top = np.argsort(clf.coef_[i])[::-1][:TOP_K_WEIGHTS]
-        for rank, j in enumerate(top, 1):
-            weights.append({"system": setting, "cuisine": cuisine, "rank": rank,
-                            "feature": feat_names[j], "weight": clf.coef_[i, j]})
-
-summary = pd.DataFrame(summary)
-summary.to_csv(os.path.join(RESULTS_DIR, "summary.csv"), index=False)
-pd.DataFrame(tuning).to_csv(os.path.join(RESULTS_DIR, "dev_tuning.csv"), index=False)
-pd.DataFrame(weights).to_csv(os.path.join(RESULTS_DIR, "top_weights.csv"), index=False)
-
-for name, p in preds.items():
-    per_class[name] = precision_recall_fscore_support(
-        test["label"], p, labels=LABELS, average=None, zero_division=0)[2]
-per_class = pd.DataFrame(per_class, index=LABELS)
-per_class["test_support"] = test["label"].value_counts().reindex(LABELS).values
-per_class.to_csv(os.path.join(RESULTS_DIR, "per_class_f1.csv"), index_label="cuisine")
-
-out = test[["id", "name", "label"]].copy()
-for name, p in preds.items():
-    out[name] = p
-out.to_csv(os.path.join(RESULTS_DIR, "test_predictions.csv"), index=False)
-
-print("=== Test results (each model tuned on dev, scored once on test) ===")
-print(summary.round(4).to_string(index=False))
-print("\n=== Test F1 per cuisine ===")
-print(per_class.round(3).to_string())
 
 
 # ---------------------------------------------------------------- 4) McNemar
@@ -314,68 +313,190 @@ def mcnemar(gold, p1, p2):
     return b, c, stat, chi2.sf(stat, df=1), "chi2"
 
 
+def mcnemar_table(pairs_to_test):
+    rows = []
+    for s1, s2 in pairs_to_test:
+        b, c, stat, p, kind = mcnemar(gold, preds[s1], preds[s2])
+        rows.append({"comparison": f"{s1} vs {s2}",
+                     "first_right_second_wrong (b)": b,
+                     "first_wrong_second_right (c)": c,
+                     "statistic": stat, "p_value": p, "test": kind,
+                     "significant_at_0.05": p < 0.05})
+    return pd.DataFrame(rows)
+
+
+summary, preds, per_class, tuning, weights = [], {}, {}, [], []
 gold = test["label"].values
-rows = []
-for other in ["b_instructions", "c_ingredients+instructions", "d_ingredients+techniques"]:
-    b, c, stat, p, kind = mcnemar(gold, preds["a_ingredients"], preds[other])
-    rows.append({"comparison": f"a_ingredients vs {other}",
-                 "a_right_other_wrong (b)": b, "a_wrong_other_right (c)": c,
-                 "statistic": stat, "p_value": p, "test": kind,
-                 "significant_at_0.05": p < 0.05})
-mc = pd.DataFrame(rows)
-mc.to_csv(os.path.join(RESULTS_DIR, "mcnemar.csv"), index=False)
-print("\n=== McNemar's test vs setting (a) ===")
-print(mc.to_string(index=False))
 
-# ---------------------------------------------------------------- 5) confusion
-lr_rows = summary[summary["system"].isin(SETTINGS)]
-best_setting = lr_rows.loc[lr_rows["dev_macro_f1"].idxmax(), "system"]
-cm = confusion_matrix(gold, preds[best_setting], labels=LABELS)
-pd.DataFrame(cm, index=LABELS, columns=LABELS).to_csv(
-    os.path.join(RESULTS_DIR, "confusion_matrix.csv"), index_label="true \\ predicted")
 
-pairs = []
-for i, t in enumerate(LABELS):
-    for j, p in enumerate(LABELS):
-        if i != j and cm[i, j] > 0:
-            pairs.append({"true": t, "predicted": p, "count": int(cm[i, j]),
-                          "share_of_true_class": cm[i, j] / cm[i].sum()})
-pairs = pd.DataFrame(pairs).sort_values("count", ascending=False).head(TOP_K_PAIRS)
-pairs.to_csv(os.path.join(RESULTS_DIR, "top_confused_pairs.csv"), index=False)
-print(f"\n=== Most confused pairs, best setting by dev macro F1: {best_setting} ===")
-print(pairs.round(3).to_string(index=False))
+def run_lr(setting, fields, c_grid):
+    """Fit on train for each C, keep the best by dev macro F1, score once on test."""
+    t0 = time.time()
+    X, feat_names = build(fields)
+    best = (-1, None, None)
+    for C in c_grid:
+        clf = LogisticRegression(C=C, max_iter=2000, random_state=SEED)
+        clf.fit(X["train"], train["label"])
+        f1 = macro_f1(dev["label"], clf.predict(X["dev"]))
+        tuning.append({"system": setting, "C": C, "dev_macro_f1": f1})
+        print(f"  {setting:28s} C={C:<5} dev macro F1 = {f1:.4f}")
+        if f1 > best[0]:
+            best = (f1, C, clf)
+    dev_f1, C, clf = best
+    preds[setting] = clf.predict(X["test"])          # the one look at test
+    summary.append({"system": setting, "best_C": C, "dev_macro_f1": dev_f1,
+                    **scores(gold, preds[setting])})
+    print(f"{setting}: best C={C}, {X['train'].shape[1]:,} features, "
+          f"test macro F1 = {summary[-1]['test_macro_f1']:.4f} ({time.time() - t0:.0f}s)\n")
 
-# ---------------------------------------------------------------- plots
-try:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    # 6) Top weights per cuisine (positive = evidence FOR that cuisine).
+    for i, cuisine in enumerate(clf.classes_):
+        top = np.argsort(clf.coef_[i])[::-1][:TOP_K_WEIGHTS]
+        for rank, j in enumerate(top, 1):
+            weights.append({"system": setting, "cuisine": cuisine, "rank": rank,
+                            "feature": feat_names[j], "weight": clf.coef_[i, j]})
 
-    norm = cm / cm.sum(axis=1, keepdims=True)
-    fig, ax = plt.subplots(figsize=(11, 9))
-    im = ax.imshow(norm, cmap="Blues", vmin=0, vmax=1)
-    ax.set_xticks(range(len(LABELS)), LABELS, rotation=90, fontsize=8)
-    ax.set_yticks(range(len(LABELS)), LABELS, fontsize=8)
-    ax.set_xlabel("Predicted cuisine")
-    ax.set_ylabel("True cuisine")
-    ax.set_title(f"Confusion matrix (row-normalised), {best_setting}, test set")
-    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    fig.tight_layout()
-    fig.savefig(os.path.join(RESULTS_DIR, "confusion_matrix.png"), dpi=200)
-    plt.close(fig)
 
-    fig, ax = plt.subplots(figsize=(8, 4))
-    ax.barh(summary["system"], summary["test_macro_f1"], color="#4a7fb5")
-    for y, v in enumerate(summary["test_macro_f1"]):
-        ax.text(v + 0.005, y, f"{v:.3f}", va="center", fontsize=9)
-    ax.invert_yaxis()
-    ax.set_xlabel("Test macro F1")
-    ax.set_xlim(0, max(1.0, summary["test_macro_f1"].max() + 0.1))
-    ax.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout()
-    fig.savefig(os.path.join(RESULTS_DIR, "macro_f1_by_setting.png"), dpi=200)
-    plt.close(fig)
-except ImportError:
-    print("matplotlib not installed; skipped the two plots (CSVs are written).")
+if ONLY_E:
+    # ------------------------------------------------------------ (e) only
+    A, C_ = "a_ingredients", "c_ingredients+instructions"
+    old_preds = os.path.join(RESULTS_DIR, "test_predictions.csv")
+    old_summary = os.path.join(RESULTS_DIR, "summary.csv")
+    if os.path.exists(old_preds):
+        prev = pd.read_csv(old_preds)
+        if list(prev["id"]) == list(test["id"]) and {A, C_} <= set(prev.columns):
+            preds[A], preds[C_] = prev[A].values, prev[C_].values
+            print(f"Reusing (a) and (c) test predictions from {old_preds}")
+    if A not in preds:
+        # Earlier results are gone (e.g. the session restarted): refit (a) and
+        # (c). Use their tuned C from an old summary.csv if one exists.
+        best_c = {}
+        if os.path.exists(old_summary):
+            best_c = pd.read_csv(old_summary).set_index("system")["best_C"].to_dict()
+        print("No earlier (a)/(c) predictions found, refitting them first.")
+        for name in (A, C_):
+            grid = [best_c[name]] if name in best_c else C_GRID
+            run_lr(name, SETTINGS[name], grid)
+    run_lr(E, SETTINGS[E], C_GRID)
 
-print(f"\nWrote results to {RESULTS_DIR}: {sorted(os.listdir(RESULTS_DIR))}")
+    pd.DataFrame(summary).to_csv(os.path.join(RESULTS_DIR, "summary_e.csv"), index=False)
+    pd.DataFrame(tuning).to_csv(os.path.join(RESULTS_DIR, "dev_tuning_e.csv"), index=False)
+    pd.DataFrame([w for w in weights if w["system"] == E]).to_csv(
+        os.path.join(RESULTS_DIR, "top_weights_e.csv"), index=False)
+    out = test[["id", "name", "label"]].copy()
+    out[E] = preds[E]
+    out.to_csv(os.path.join(RESULTS_DIR, "test_predictions_e.csv"), index=False)
+    pc = pd.DataFrame({E: precision_recall_fscore_support(
+        gold, preds[E], labels=LABELS, average=None, zero_division=0)[2]}, index=LABELS)
+    pc.to_csv(os.path.join(RESULTS_DIR, "per_class_f1_e.csv"), index_label="cuisine")
+
+    mc = mcnemar_table([(A, E), (C_, E)])
+    mc.to_csv(os.path.join(RESULTS_DIR, "mcnemar_e.csv"), index=False)
+    e_row = summary[-1]
+    print("=== Setting (e) on test ===")
+    print(pd.DataFrame([e_row]).round(4).to_string(index=False))
+    for name in (A, C_):
+        print(f"  {name}: test macro F1 = {macro_f1(gold, preds[name]):.4f}")
+    print("\n=== McNemar's test for (e) ===")
+    print(mc.to_string(index=False))
+    print(f"\nWrote *_e.csv files to {RESULTS_DIR}")
+
+else:
+    # ------------------------------------------------------------ full run
+    # 1) Baselines (fit on train labels only).
+    for name, strategy in [("baseline_most_frequent", "most_frequent"),
+                           ("baseline_random", "uniform")]:
+        clf = DummyClassifier(strategy=strategy, random_state=SEED)
+        clf.fit(np.zeros((len(train), 1)), train["label"])
+        preds[name] = clf.predict(np.zeros((len(test), 1)))
+        dev_f1 = macro_f1(dev["label"], clf.predict(np.zeros((len(dev), 1))))
+        summary.append({"system": name, "best_C": None, "dev_macro_f1": dev_f1,
+                        **scores(gold, preds[name])})
+
+    # 2-3) Logistic regression in every setting, C tuned on dev.
+    for setting, fields in SETTINGS.items():
+        run_lr(setting, fields, C_GRID)
+
+    summary = pd.DataFrame(summary)
+    summary.to_csv(os.path.join(RESULTS_DIR, "summary.csv"), index=False)
+    pd.DataFrame(tuning).to_csv(os.path.join(RESULTS_DIR, "dev_tuning.csv"), index=False)
+    pd.DataFrame(weights).to_csv(os.path.join(RESULTS_DIR, "top_weights.csv"), index=False)
+
+    for name, p in preds.items():
+        per_class[name] = precision_recall_fscore_support(
+            gold, p, labels=LABELS, average=None, zero_division=0)[2]
+    per_class = pd.DataFrame(per_class, index=LABELS)
+    per_class["test_support"] = test["label"].value_counts().reindex(LABELS).values
+    per_class.to_csv(os.path.join(RESULTS_DIR, "per_class_f1.csv"), index_label="cuisine")
+
+    out = test[["id", "name", "label"]].copy()
+    for name, p in preds.items():
+        out[name] = p
+    out.to_csv(os.path.join(RESULTS_DIR, "test_predictions.csv"), index=False)
+
+    print("=== Test results (each model tuned on dev, scored once on test) ===")
+    print(summary.round(4).to_string(index=False))
+    print("\n=== Test F1 per cuisine ===")
+    print(per_class.round(3).to_string())
+
+    # 4) McNemar
+    A = "a_ingredients"
+    mc = mcnemar_table([(A, "b_instructions"), (A, "c_ingredients+instructions"),
+                        (A, "d_ingredients+techniques"), (A, E),
+                        ("c_ingredients+instructions", E)])
+    mc.to_csv(os.path.join(RESULTS_DIR, "mcnemar.csv"), index=False)
+    print("\n=== McNemar's test ===")
+    print(mc.to_string(index=False))
+
+    # 5) confusion
+    lr_rows = summary[summary["system"].isin(SETTINGS)]
+    best_setting = lr_rows.loc[lr_rows["dev_macro_f1"].idxmax(), "system"]
+    cm = confusion_matrix(gold, preds[best_setting], labels=LABELS)
+    pd.DataFrame(cm, index=LABELS, columns=LABELS).to_csv(
+        os.path.join(RESULTS_DIR, "confusion_matrix.csv"), index_label="true \\ predicted")
+
+    pairs = []
+    for i, t in enumerate(LABELS):
+        for j, p in enumerate(LABELS):
+            if i != j and cm[i, j] > 0:
+                pairs.append({"true": t, "predicted": p, "count": int(cm[i, j]),
+                              "share_of_true_class": cm[i, j] / cm[i].sum()})
+    pairs = pd.DataFrame(pairs).sort_values("count", ascending=False).head(TOP_K_PAIRS)
+    pairs.to_csv(os.path.join(RESULTS_DIR, "top_confused_pairs.csv"), index=False)
+    print(f"\n=== Most confused pairs, best setting by dev macro F1: {best_setting} ===")
+    print(pairs.round(3).to_string(index=False))
+
+    # ---------------------------------------------------------------- plots
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        norm = cm / cm.sum(axis=1, keepdims=True)
+        fig, ax = plt.subplots(figsize=(11, 9))
+        im = ax.imshow(norm, cmap="Blues", vmin=0, vmax=1)
+        ax.set_xticks(range(len(LABELS)), LABELS, rotation=90, fontsize=8)
+        ax.set_yticks(range(len(LABELS)), LABELS, fontsize=8)
+        ax.set_xlabel("Predicted cuisine")
+        ax.set_ylabel("True cuisine")
+        ax.set_title(f"Confusion matrix (row-normalised), {best_setting}, test set")
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        fig.tight_layout()
+        fig.savefig(os.path.join(RESULTS_DIR, "confusion_matrix.png"), dpi=200)
+        plt.close(fig)
+
+        fig, ax = plt.subplots(figsize=(8, 4))
+        ax.barh(summary["system"], summary["test_macro_f1"], color="#4a7fb5")
+        for y, v in enumerate(summary["test_macro_f1"]):
+            ax.text(v + 0.005, y, f"{v:.3f}", va="center", fontsize=9)
+        ax.invert_yaxis()
+        ax.set_xlabel("Test macro F1")
+        ax.set_xlim(0, max(1.0, summary["test_macro_f1"].max() + 0.1))
+        ax.spines[["top", "right"]].set_visible(False)
+        fig.tight_layout()
+        fig.savefig(os.path.join(RESULTS_DIR, "macro_f1_by_setting.png"), dpi=200)
+        plt.close(fig)
+    except ImportError:
+        print("matplotlib not installed; skipped the two plots (CSVs are written).")
+
+    print(f"\nWrote results to {RESULTS_DIR}: {sorted(os.listdir(RESULTS_DIR))}")
